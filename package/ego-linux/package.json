@@ -1,0 +1,17 @@
+{
+  "bin": {
+    "ego-browser": "bin/ego-browser.mjs"
+  },
+  "description": "Minimal Linux host for ego-browser scripts: stock Chromium over CDP, headless, fresh profile per task space.",
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "name": "ego-linux",
+  "private": true,
+  "scripts": {
+    "test": "node --test src/*.test.mjs"
+  },
+  "type": "module",
+  "version": "0.1.0"
+}
