@@ -9,10 +9,15 @@ URL="https://storage.googleapis.com/chrome-for-testing-public/${VERSION}/linux64
 DEST="${EGO_LINUX_CACHE:-$HOME/.cache/ego-linux}"
 
 mkdir -p "$DEST"
+chmod 700 "$DEST"
 cd "$DEST"
-curl -fsSL -o shell.zip "$URL"
-echo "${SHA256}  shell.zip" | sha256sum -c -
-python3 -c "import zipfile; zipfile.ZipFile('shell.zip').extractall('.')"
+TMPZIP=$(mktemp "$DEST/.shell.XXXXXX.zip")
+trap 'rm -f "$TMPZIP"' EXIT
+curl -fsSL --proto '=https' --tlsv1.2 -o "$TMPZIP" "$URL"
+echo "${SHA256}  $TMPZIP" | sha256sum -c -
+python3 -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall('.')" "$TMPZIP"
+rm -f "$TMPZIP"
+trap - EXIT
 chmod +x chrome-headless-shell-linux64/chrome-headless-shell
 ./chrome-headless-shell-linux64/chrome-headless-shell --version
 echo "Installed to $DEST/chrome-headless-shell-linux64/chrome-headless-shell"

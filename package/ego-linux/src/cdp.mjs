@@ -1,46 +1,49 @@
-// Minimal CDP client over Node's built-in WebSocket (Node >= 22).
-// The endpoint is always loopback; see host.mjs for launch flags.
+// CDP client over --remote-debugging-pipe (inherited FDs 3/4).
+//
+// No TCP listener at all: nothing for another local process to connect
+// to, no port to race for, no Origin check to get wrong. Messages are
+// NUL-delimited JSON, per Chromium's pipe transport.
 
 export class CdpClient {
-  constructor(wsUrl) {
-    this.wsUrl = wsUrl;
+  constructor(writeStream, readStream) {
+    this.writeStream = writeStream;
     this.nextId = 1;
     this.pending = new Map();
     this.listeners = new Map();
+    let buffer = Buffer.alloc(0);
+    readStream.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      let index;
+      while ((index = buffer.indexOf(0)) !== -1) {
+        const raw = buffer.subarray(0, index).toString("utf8");
+        buffer = buffer.subarray(index + 1);
+        if (!raw) continue;
+        let msg;
+        try { msg = JSON.parse(raw); } catch { continue; }
+        this.dispatch(msg);
+      }
+    });
   }
 
-  async connect(timeoutMs = 15000) {
-    this.ws = new WebSocket(this.wsUrl);
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("CDP connect timeout")), timeoutMs);
-      this.ws.addEventListener("open", () => { clearTimeout(timer); resolve(); }, { once: true });
-      this.ws.addEventListener("error", (e) => {
-        clearTimeout(timer);
-        reject(new Error(`CDP connect failed: ${e.message ?? "websocket error"}`));
-      }, { once: true });
-    });
-    this.ws.addEventListener("message", (event) => {
-      let msg;
-      try { msg = JSON.parse(event.data); } catch { return; }
-      if (msg.id !== undefined && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
-        else resolve(msg.result ?? {});
-        return;
+  dispatch(msg) {
+    if (msg.id !== undefined && this.pending.has(msg.id)) {
+      const { resolve, reject } = this.pending.get(msg.id);
+      this.pending.delete(msg.id);
+      if (msg.error) reject(new Error(`CDP ${msg.error.code}: ${msg.error.message}`));
+      else resolve(msg.result ?? {});
+      return;
+    }
+    if (msg.method) {
+      for (const fn of [...(this.listeners.get(msg.method) ?? [])]) {
+        try { fn(msg.params ?? {}, msg.sessionId); } catch { /* not fatal */ }
       }
-      if (msg.method) {
-        for (const fn of this.listeners.get(msg.method) ?? []) {
-          try { fn(msg.params ?? {}, msg.sessionId); } catch { /* listener errors are not fatal */ }
-        }
-      }
-    });
-    return this;
+    }
   }
 
   on(method, fn) {
-    if (!this.listeners.has(method)) this.listeners.set(method, []);
-    this.listeners.get(method).push(fn);
+    if (!this.listeners.has(method)) this.listeners.set(method, new Set());
+    this.listeners.get(method).add(fn);
+    return () => this.listeners.get(method)?.delete(fn);
   }
 
   send(method, params = {}, sessionId = undefined, timeoutMs = 60000) {
@@ -56,23 +59,27 @@ export class CdpClient {
         resolve: (v) => { clearTimeout(timer); resolve(v); },
         reject: (e) => { clearTimeout(timer); reject(e); },
       });
-      this.ws.send(JSON.stringify(payload));
+      this.writeStream.write(JSON.stringify(payload) + "\0");
     });
   }
 
   waitFor(method, { sessionId, timeoutMs = 30000, predicate } = {}) {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`waitFor ${method} timeout`)), timeoutMs);
-      this.on(method, (params, sid) => {
+      const timer = setTimeout(() => {
+        off();
+        reject(new Error(`waitFor ${method} timeout`));
+      }, timeoutMs);
+      const off = this.on(method, (params, sid) => {
         if (sessionId && sid !== sessionId) return;
         if (predicate && !predicate(params)) return;
         clearTimeout(timer);
+        off();
         resolve(params);
       });
     });
   }
 
   close() {
-    try { this.ws?.close(); } catch { /* already closed */ }
+    try { this.writeStream.end(); } catch { /* already closed */ }
   }
 }

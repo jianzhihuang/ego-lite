@@ -29,7 +29,9 @@ page.url(), page.title(), page.close().
 
 Limits: headless only; pages do not persist across rounds (the profile
 directory does, until finish deletes it); no logged-in state import;
-private/loopback navigation is refused unless EGO_ALLOW_PRIVATE=1.
+private/loopback requests are refused unless EGO_ALLOW_PRIVATE=1.
+The stdin script runs with full local Node.js privileges; treat script
+generation as code execution.
 `;
 
 async function readStdin() {

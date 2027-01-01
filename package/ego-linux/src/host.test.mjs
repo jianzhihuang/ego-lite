@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { validateNavigationUrl } from "./validate.mjs";
+import { validateConnectTarget, validateNavigationUrl } from "./validate.mjs";
 import { launchArgs } from "./host.mjs";
 
 test("public https URL passes", () => {
@@ -39,11 +39,42 @@ test("non-standard ports are blocked unless explicitly allowed", () => {
   );
 });
 
-test("launch args keep CDP loopback-only without a wildcard origin", () => {
-  const args = launchArgs({ port: 9222, profileDir: "/tmp/profile" });
-  assert.ok(args.includes("--remote-debugging-address=127.0.0.1"));
-  assert.ok(args.includes("--remote-allow-origins=http://127.0.0.1"));
-  assert.ok(!args.some((a) => a.includes("allow-origins=*")));
+test("launch args use CDP pipe, no debugging TCP port or wildcard origin", () => {
+  process.env.EGO_ALLOW_NO_SANDBOX = "1";
+  const args = launchArgs({ profileDir: "/tmp/profile" });
+  assert.ok(args.includes("--remote-debugging-pipe"));
+  assert.ok(!args.some((a) => a.startsWith("--remote-debugging-port")));
+  assert.ok(!args.some((a) => a.includes("allow-origins")));
   assert.ok(!args.includes("--disable-web-security"));
   assert.ok(!args.includes("--ignore-certificate-errors"));
+});
+
+test("mapped IPv6, trailing dots, single labels, multicast are blocked", () => {
+  for (const url of [
+    "http://[::ffff:127.0.0.1]/",
+    "http://[::ffff:169.254.169.254]/latest/meta-data/",
+    "http://[::ffff:10.0.0.1]/",
+    "http://[64:ff9b::127.0.0.1]/",
+    "http://[fec0::1]/",
+    "http://[ff02::1]/",
+    "http://224.0.0.1/",
+    "http://localhost./",
+    "http://metadata.google.internal./",
+    "http://printer.local./",
+    "http://metadata/",
+    "http://redis/",
+  ]) {
+    assert.throws(() => validateNavigationUrl(url), /blocked/, url);
+  }
+  assert.equal(validateNavigationUrl("https://example.com./"),
+    "https://example.com./");
+});
+
+test("CONNECT targets get the same SSRF rules", () => {
+  assert.deepEqual(validateConnectTarget("example.com:443"),
+    { host: "example.com", port: 443 });
+  for (const target of ["127.0.0.1:443", "example.com:22",
+    "localhost.:443", "metadata:443", "example.com", "a b:443"]) {
+    assert.throws(() => validateConnectTarget(target), undefined, target);
+  }
 });

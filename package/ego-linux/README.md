@@ -53,20 +53,34 @@ Differences from a full desktop port are intentional restrictions:
   Chrome profile/cookie import and no third-party sign-in flow, so this
   host cannot act as the user's real accounts. Login, payment, and
   captcha work stays in the user's own browser.
-- **Loopback-only CDP.** The DevTools port binds `127.0.0.1` on a random
-  port and accepts only the `http://127.0.0.1` origin — never
-  `--remote-allow-origins=*`, which would let any visited website open a
-  WebSocket to the DevTools endpoint.
+- **No CDP TCP port.** DevTools runs over `--remote-debugging-pipe`
+  (inherited FDs), so there is no loopback port for another local
+  process to hijack and no Origin check to get wrong.
 - **No servers.** No HTTP UI, no MCP server, no background daemon, no
   telemetry, no update check. The host makes no network requests of its
   own; only the browser navigates where the script tells it.
-- **SSRF guard.** Navigation to private/loopback addresses,
-  non-standard ports, non-http(s) schemes, and URLs with embedded
-  credentials is refused (`src/validate.mjs`). Set
-  `EGO_ALLOW_PRIVATE=1` only for local development against your own
-  services.
-- **Sandbox stays on** for normal users; `--no-sandbox` is added only
-  when running as root, where Chromium cannot sandbox.
+- **SSRF guard on every request.** Private/loopback addresses
+  (including IPv4-mapped/NAT64 IPv6 forms), trailing-dot and
+  single-label hostnames, non-standard ports, non-http(s) schemes, and
+  URLs with embedded credentials are refused (`src/validate.mjs`), and
+  the check runs via CDP Fetch interception on redirects and
+  subresources too, not just the first navigation. Residual gap: a
+  public hostname resolving to a private address; an upstream egress
+  proxy resolves names itself, otherwise set `EGO_DNS_CHECK=1` to
+  check A/AAAA records per request. Set `EGO_ALLOW_PRIVATE=1` only for
+  local development against your own services.
+- **Sandbox stays on.** As root, where Chromium cannot sandbox, the
+  host refuses to start unless the operator explicitly sets
+  `EGO_ALLOW_NO_SANDBOX=1`, and warns on stderr when it does.
+- **Whitelisted browser environment.** Chromium is spawned with a
+  minimal env allowlist, so proxy credentials and other host secrets
+  are not inherited into the browser process tree.
+- **Script trust boundary.** `ego-browser nodejs` executes the stdin
+  script with full local Node.js privileges, like the upstream CLI.
+  Treat script generation as code execution: if page content can
+  influence the script (prompt injection), run the host in an isolated
+  container/VM. Screenshot paths are restricted to the working
+  directory, the state dir, or `$EGO_SCREENSHOT_DIR`.
 - **State is minimal and private.** `~/.local/share/ego-lite-linux/`
   (mode 0700) holds space names/ids and profiles; no page content is
   written to disk except screenshots the script explicitly requests.
@@ -74,10 +88,16 @@ Differences from a full desktop port are intentional restrictions:
   leaking credentials: the host runs a loopback forwarding proxy
   (`src/proxy.mjs`) that adds `Proxy-Authorization` from the
   `HTTPS_PROXY` environment variable in memory only. Credentials never
-  appear in Chromium's argv, on disk, or in logs. If that proxy also
-  intercepts TLS, pin its CA with `EGO_CA_SPKI=<base64 SPKI hash>`; only
-  that CA is trusted, certificate verification is never disabled
-  wholesale.
+  appear in Chromium's argv, on disk, or in logs, and Chromium itself
+  must present a random per-run credential to the local proxy
+  (answered over CDP, so other local processes cannot ride it). If
+  that proxy also intercepts TLS, point `EGO_CA_CERT` at its CA
+  certificate: it is imported into a profile-local NSS database so
+  Chromium verifies normally. `EGO_CA_SPKI=<base64 SPKI hash>` remains
+  as a fallback; certificate verification is never disabled wholesale.
+  Note the pinned Chromium build needs regular version bumps — treat
+  `scripts/download-chromium.sh` as a starting point, not a frozen
+  binary to run for months.
 
 ## Limitations
 

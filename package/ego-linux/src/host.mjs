@@ -7,8 +7,8 @@
 //
 //   - headless only, fresh isolated profile per task space, deleted on
 //     finish; no Chrome profile/cookie import, no logged-in state;
-//   - CDP binds 127.0.0.1 on a random port and only accepts the loopback
-//     origin (never --remote-allow-origins=*);
+//   - CDP runs over --remote-debugging-pipe (inherited FDs): no TCP
+//     listener for another local process to hijack, no Origin to forge;
 //   - no HTTP UI server, no MCP server, no third-party sign-in flow,
 //     no telemetry, no update check, no external requests of its own;
 //   - navigation URLs are validated (see validate.mjs): private/loopback
@@ -21,14 +21,15 @@
 // snapshot format is a compact accessibility-tree rendering, not the
 // native one. Login/payment/captcha work does not belong here.
 
-import { spawn } from "node:child_process";
-import { createServer } from "node:net";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
+import { lookup } from "node:dns/promises";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { CdpClient } from "./cdp.mjs";
-import { validateNavigationUrl } from "./validate.mjs";
+import { isPrivateIp, validateNavigationUrl } from "./validate.mjs";
 import { startForwardProxy } from "./proxy.mjs";
 
 export const VERSION = "0.1.0-linux-minimal";
@@ -65,7 +66,7 @@ export function proxyConfig(env = process.env) {
   }
 }
 
-export function launchArgs({ port, profileDir, proxy = proxyConfig() }) {
+export function launchArgs({ profileDir, proxy = null }) {
   const args = [
     "--headless=new",
     "--no-first-run",
@@ -73,24 +74,37 @@ export function launchArgs({ port, profileDir, proxy = proxyConfig() }) {
     "--disable-background-timer-throttling",
     "--window-size=1280,900",
     "--force-device-scale-factor=1",
-    // Loopback CDP, loopback origin only. A wildcard origin would let any
-    // website the browser visits open a WebSocket to the DevTools port.
-    `--remote-debugging-port=${port}`,
-    "--remote-debugging-address=127.0.0.1",
-    "--remote-allow-origins=http://127.0.0.1",
+    // CDP over inherited pipes: no debugging TCP port exists.
+    "--remote-debugging-pipe",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-sync",
+    "--disable-extensions",
+    "--no-pings",
     `--user-data-dir=${profileDir}`,
     "about:blank",
   ];
-  // Chromium refuses to run sandboxed as root; only then drop the sandbox,
-  // and say so. Normal desktop users keep the sandbox.
+  // Chromium cannot sandbox as root. Refuse to silently drop that
+  // boundary: the operator must opt in explicitly, and it is announced.
   if (typeof process.getuid === "function" && process.getuid() === 0) {
+    if (process.env.EGO_ALLOW_NO_SANDBOX !== "1") {
+      throw new Error(
+        "refusing to run Chromium as root without a sandbox; " +
+        "run as a normal user, or set EGO_ALLOW_NO_SANDBOX=1 to accept the risk",
+      );
+    }
+    console.error("ego-browser: WARNING running Chromium with --no-sandbox as root");
     args.push("--no-sandbox", "--disable-dev-shm-usage");
   }
   // Environments behind a TLS-intercepting egress proxy can pin that
   // proxy CA by SPKI hash. This is deliberately not
   // --ignore-certificate-errors: only the named CA is trusted.
   if (process.env.EGO_CA_SPKI) {
-    args.push(`--ignore-certificate-errors-spki-list=${process.env.EGO_CA_SPKI}`);
+    const spki = process.env.EGO_CA_SPKI;
+    if (!/^[A-Za-z0-9+/]{43}=$/.test(spki)) {
+      throw new Error("EGO_CA_SPKI must be a base64 SHA-256 SPKI hash");
+    }
+    args.push(`--ignore-certificate-errors-spki-list=${spki}`);
   }
   if (proxy) {
     // Credentials never go in argv (visible in the process table); proxy
@@ -99,17 +113,6 @@ export function launchArgs({ port, profileDir, proxy = proxyConfig() }) {
     if (proxy.bypass) args.push(`--proxy-bypass-list=${proxy.bypass}`);
   }
   return args;
-}
-
-async function freePort() {
-  return new Promise((resolve, reject) => {
-    const server = createServer();
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
 }
 
 async function stateFile() {
@@ -126,7 +129,39 @@ async function loadSpaces() {
 }
 
 async function saveSpaces(state) {
-  await writeFile(await stateFile(), JSON.stringify(state, null, 2), { mode: 0o600 });
+  const file = await stateFile();
+  const tmp = `${file}.tmp-${process.pid}`;
+  await writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+  const { rename } = await import("node:fs/promises");
+  await rename(tmp, file);
+}
+
+// Serialize spaces.json read-modify-write across concurrent processes
+// with an exclusive lock file; stale locks (>10s) are broken.
+async function withSpacesLock(fn) {
+  const { open, stat, unlink } = await import("node:fs/promises");
+  await mkdir(STATE_DIR, { recursive: true, mode: 0o700 });
+  const lockPath = join(STATE_DIR, "spaces.lock");
+  const deadline = Date.now() + 10000;
+  let handle = null;
+  while (!handle) {
+    try {
+      handle = await open(lockPath, "wx", 0o600);
+    } catch {
+      try {
+        const info = await stat(lockPath);
+        if (Date.now() - info.mtimeMs > 10000) await unlink(lockPath);
+      } catch { /* raced removal */ }
+      if (Date.now() > deadline) throw new Error("spaces.json lock timeout");
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await handle.close().catch(() => {});
+    await unlink(lockPath).catch(() => {});
+  }
 }
 
 class Page {
@@ -231,7 +266,14 @@ class Page {
   async screenshot({ path } = {}) {
     const { data } = await this.send("Page.captureScreenshot", { format: "png" }, 30000);
     const buffer = Buffer.from(data, "base64");
-    const out = path ?? join(STATE_DIR, `shot-${Date.now()}.png`);
+    const out = path ? resolve(path) : join(STATE_DIR, `shot-${Date.now()}.png`);
+    const roots = [resolve(process.cwd()), resolve(STATE_DIR),
+      ...(process.env.EGO_SCREENSHOT_DIR ? [resolve(process.env.EGO_SCREENSHOT_DIR)] : [])];
+    if (!roots.some((root) => out === root || out.startsWith(root + sep))) {
+      throw new Error(
+        `screenshot path must be under the working directory or EGO_SCREENSHOT_DIR: ${out}`,
+      );
+    }
     await writeFile(out, buffer, { mode: 0o600 });
     return out;
   }
@@ -326,7 +368,15 @@ export class LinuxHost {
   }
 
   async ensureBrowser(profileDir) {
-    if (this.cdp) return;
+    if (this.cdp) {
+      if (this.profileDir !== profileDir) {
+        throw new Error(
+          "one script round drives one task space/profile; " +
+          "finish this space before creating another",
+        );
+      }
+      return;
+    }
     const chromium = findChromium();
     if (!chromium) {
       throw new Error(
@@ -337,34 +387,98 @@ export class LinuxHost {
     const upstream = proxyConfig();
     let proxy = null;
     if (upstream) {
-      this.forwardProxy = await startForwardProxy(upstream);
+      this.forwardProxy = await startForwardProxy(upstream, { allowPrivate: ALLOW_PRIVATE });
       proxy = { server: `http://127.0.0.1:${this.forwardProxy.port}`,
                 bypass: upstream.bypass };
     }
     await mkdir(profileDir, { recursive: true, mode: 0o700 });
-    const port = await freePort();
-    this.browser = spawn(chromium, launchArgs({ port, profileDir, proxy }), {
-      stdio: ["ignore", "ignore", "pipe"],
+    // Whitelisted environment: the browser must not inherit proxy
+    // credentials or any other secrets from the host process.
+    const env = {};
+    for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TZ",
+      "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
+      "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"]) {
+      if (process.env[key]) env[key] = process.env[key];
+    }
+    if (process.env.EGO_CA_CERT) {
+      // TLS-intercepting egress proxy: import its CA into a profile-local
+      // NSS database so Chromium verifies normally. (The SPKI
+      // ignore-list alternative interacts badly with Fetch interception.)
+      const nssHome = join(profileDir, "nss-home");
+      const nssDb = join(nssHome, ".pki", "nssdb");
+      await mkdir(nssDb, { recursive: true, mode: 0o700 });
+      const run = promisify(execFile);
+      await run("certutil", ["-d", `sql:${nssDb}`, "-N", "--empty-password"])
+        .catch(() => {});
+      await run("certutil", ["-d", `sql:${nssDb}`, "-A", "-t", "C,,",
+        "-n", "ego-egress-ca", "-i", process.env.EGO_CA_CERT]);
+      env.HOME = nssHome;
+    }
+    this.browser = spawn(chromium, launchArgs({ profileDir, proxy }), {
+      stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
+      env,
     });
     let stderr = "";
     this.browser.stderr.on("data", (d) => { stderr += d; });
-    const deadline = Date.now() + 20000;
-    let wsUrl = null;
-    while (Date.now() < deadline) {
+    this.browser.once("exit", (code) => {
+      if (!this.cdpReady) this.browserExit = { code, stderr: stderr.slice(-500) };
+    });
+    this.cdp = new CdpClient(this.browser.stdio[3], this.browser.stdio[4]);
+    try {
+      await this.cdp.send("Browser.getVersion", {}, undefined, 20000);
+    } catch (error) {
+      throw new Error(
+        `Chromium did not start: ${this.browserExit?.stderr ?? error.message}`,
+      );
+    }
+    this.cdpReady = true;
+    await this.cdp.send("Browser.setDownloadBehavior", { behavior: "deny" })
+      .catch(() => {});
+    this.installRequestGuard();
+  }
+
+  // Validate every network request, not just the first navigation:
+  // redirects, subresources, fetch/XHR and clicks to private targets
+  // are refused here. Also answers the local forwarding proxy's
+  // per-run credential challenge.
+  installRequestGuard() {
+    const dnsCache = new Map();
+    this.cdp.on("Fetch.requestPaused", async (params, sessionId) => { if (process.env.EGO_DEBUG) console.error("paused", params.request?.url?.slice(0,90));
+      const url = params.request?.url ?? "";
+      let allowed = true;
       try {
-        const res = await fetch(`http://127.0.0.1:${port}/json/version`);
-        if (res.ok) {
-          wsUrl = (await res.json()).webSocketDebuggerUrl;
-          break;
+        validateNavigationUrl(url, { allowPrivate: ALLOW_PRIVATE });
+        if (process.env.EGO_DNS_CHECK === "1" && !ALLOW_PRIVATE) {
+          const host = new URL(url).hostname.replace(/^\[|\]$/g, "");
+          if (!dnsCache.has(host)) {
+            const records = await lookup(host, { all: true }).catch(() => []);
+            dnsCache.set(host, records.every((r) => !isPrivateIp(r.address)));
+          }
+          allowed = dnsCache.get(host);
         }
-      } catch { /* not up yet */ }
-      if (this.browser.exitCode !== null) break;
-      await new Promise((r) => setTimeout(r, 200));
-    }
-    if (!wsUrl) {
-      throw new Error(`Chromium did not start: ${stderr.slice(-500)}`);
-    }
-    this.cdp = await new CdpClient(wsUrl).connect();
+      } catch {
+        allowed = false;
+      }
+      if (allowed) {
+        await this.cdp.send("Fetch.continueRequest",
+          { requestId: params.requestId }, sessionId).catch(() => {});
+      } else {
+        await this.cdp.send("Fetch.failRequest",
+          { requestId: params.requestId, errorReason: "BlockedByClient" },
+          sessionId).catch(() => {});
+      }
+    });
+    this.cdp.on("Fetch.authRequired", async (params, sessionId) => { if (process.env.EGO_DEBUG) console.error("authRequired", params.authChallenge?.source, params.authChallenge?.origin);
+      const isLocalProxy = params.authChallenge?.source === "Proxy" && this.forwardProxy;
+      await this.cdp.send("Fetch.continueWithAuth", {
+        requestId: params.requestId,
+        authChallengeResponse: isLocalProxy
+          ? { response: "ProvideCredentials",
+              username: this.forwardProxy.localUser,
+              password: this.forwardProxy.localPass }
+          : { response: "CancelAuth" },
+      }, sessionId).catch(() => {});
+    });
   }
 
   async newPage() {
@@ -375,19 +489,36 @@ export class LinuxHost {
     const page = new Page(this, `p${this.pages.length + 1}`, targetId, sessionId);
     await page.send("Page.enable");
     await page.send("Runtime.enable");
+    await page.send("Fetch.enable", {
+      handleAuthRequests: true,
+      patterns: [{ urlPattern: "*" }],
+    });
     this.pages.push(page);
     return page;
   }
 
-  async createTaskSpace(name) {
-    const state = await loadSpaces();
-    let record = state.spaces.find((s) => s.name === name);
-    if (!record) {
-      record = { id: state.nextId++, name, createdAt: new Date().toISOString() };
-      state.spaces.push(record);
-      await saveSpaces(state);
+  profileDirFor(record) {
+    if (!Number.isInteger(record.id) || record.id <= 0) {
+      throw new Error(`invalid task space id in state: ${record.id}`);
     }
-    await this.ensureBrowser(join(STATE_DIR, "profiles", String(record.id)));
+    return join(STATE_DIR, "profiles", String(record.id));
+  }
+
+  async createTaskSpace(name) {
+    const record = await withSpacesLock(async () => {
+      const state = await loadSpaces();
+      if (state.spaces.some((space) => space.name === name)) {
+        throw new Error(
+          `task space already exists: ${name}; useTaskSpace() to continue it, ` +
+          "or finish it first (profiles are never silently reused)",
+        );
+      }
+      const created = { id: state.nextId++, name, createdAt: new Date().toISOString() };
+      state.spaces.push(created);
+      await saveSpaces(state);
+      return created;
+    });
+    await this.ensureBrowser(this.profileDirFor(record));
     if (this.pages.length === 0) await this.newPage();
     const task = new TaskSpace(this, record);
     this.spacesUsed.push(task);
@@ -397,10 +528,10 @@ export class LinuxHost {
   async useTaskSpace(nameOrId) {
     const state = await loadSpaces();
     const record = state.spaces.find(
-      (s) => s.name === nameOrId || s.id === nameOrId,
+      (space) => space.name === nameOrId || space.id === nameOrId,
     );
     if (!record) throw new Error(`task space not found: ${nameOrId}`);
-    await this.ensureBrowser(join(STATE_DIR, "profiles", String(record.id)));
+    await this.ensureBrowser(this.profileDirFor(record));
     if (this.pages.length === 0) await this.newPage();
     const task = new TaskSpace(this, record);
     this.spacesUsed.push(task);
@@ -409,21 +540,25 @@ export class LinuxHost {
 
   async listTaskSpaces() {
     const state = await loadSpaces();
-    return state.spaces.map((s) => ({ ...s, ownership: "agent" }));
+    return state.spaces.map((space) => ({ ...space, ownership: "agent" }));
   }
 
   async finishSpace(task, keep) {
-    const state = await loadSpaces();
-    state.spaces = state.spaces.filter((s) => s.id !== task.id);
-    await saveSpaces(state);
-    task.finished = true;
-    if (keep.length === 0) {
-      // Fresh-profile guarantee: nothing from this space survives finish.
-      await this.shutdown();
-      await rm(join(STATE_DIR, "profiles", String(task.id)), {
-        recursive: true, force: true,
-      });
+    if (keep.length > 0) {
+      // Kept pages mean the space (record + profile) stays addressable
+      // for a later round; nothing is orphaned on disk.
+      task.finished = false;
+      return;
     }
+    await withSpacesLock(async () => {
+      const state = await loadSpaces();
+      state.spaces = state.spaces.filter((space) => space.id !== task.id);
+      await saveSpaces(state);
+    });
+    task.finished = true;
+    // Fresh-profile guarantee: nothing from this space survives finish.
+    await this.shutdown();
+    await rm(this.profileDirFor(task), { recursive: true, force: true });
   }
 
   async shutdown() {
