@@ -60,41 +60,46 @@ Differences from a full desktop port are intentional restrictions:
   telemetry, no update check. The host makes no network requests of its
   own; only the browser navigates where the script tells it.
 - **SSRF guard on every request.** Private/loopback addresses
-  (including IPv4-mapped/NAT64 IPv6 forms), trailing-dot and
-  single-label hostnames, non-standard ports, non-http(s) schemes, and
-  URLs with embedded credentials are refused (`src/validate.mjs`), and
-  the check runs via CDP Fetch interception on redirects and
-  subresources too, not just the first navigation. Residual gap: a
-  public hostname resolving to a private address; an upstream egress
-  proxy resolves names itself, otherwise set `EGO_DNS_CHECK=1` to
-  check A/AAAA records per request. Set `EGO_ALLOW_PRIVATE=1` only for
-  local development against your own services.
+  (including IPv4-mapped/IPv4-translated/NAT64/6to4 IPv6 forms),
+  trailing-dot and single-label hostnames, non-standard ports,
+  non-http(s) schemes, and URLs with embedded credentials are refused
+  (`src/validate.mjs`). The check runs via both CDP Fetch interception
+  across all auto-attached targets (pages, popups, OOPIFs, and workers)
+  and the local loopback guard proxy (`--proxy-bypass-list=<-loopback>`,
+  covering WebSockets too). When `EGO_DNS_CHECK=1` is set without an
+  upstream proxy, DNS is resolved fail-closed and the verified IP is
+  pinned on connect (preventing DNS rebinding). Set `EGO_ALLOW_PRIVATE=1`
+  only for local development against your own services.
 - **Sandbox stays on.** As root, where Chromium cannot sandbox, the
   host refuses to start unless the operator explicitly sets
   `EGO_ALLOW_NO_SANDBOX=1`, and warns on stderr when it does.
 - **Whitelisted browser environment.** Chromium is spawned with a
-  minimal env allowlist, so proxy credentials and other host secrets
-  are not inherited into the browser process tree.
+  minimal env allowlist and profile-local `XDG_CONFIG_HOME` /
+  `XDG_CACHE_HOME`, so proxy credentials and other host secrets are not
+  inherited into the browser process tree.
 - **Script trust boundary.** `ego-browser nodejs` executes the stdin
   script with full local Node.js privileges, like the upstream CLI.
   Treat script generation as code execution: if page content can
   influence the script (prompt injection), run the host in an isolated
-  container/VM. Screenshot paths are restricted to the working
-  directory, the state dir, or `$EGO_SCREENSHOT_DIR`.
+  container/VM. Screenshot paths are restricted (with `realpath` +
+  `O_NOFOLLOW` symlink checks) to the working directory,
+  `$EGO_LINUX_STATE_DIR/screenshots`, or `$EGO_SCREENSHOT_DIR`.
 - **State is minimal and private.** `~/.local/share/ego-lite-linux/`
   (mode 0700) holds space names/ids and profiles; no page content is
   written to disk except screenshots the script explicitly requests.
 - **Authenticated egress proxies** (cloud VMs) are supported without
   leaking credentials: the host runs a loopback forwarding proxy
-  (`src/proxy.mjs`) that adds `Proxy-Authorization` from the
+  (`src/proxy.mjs`, supporting both `http://` and `https://` upstream
+  proxies over TLS) that adds `Proxy-Authorization` from the
   `HTTPS_PROXY` environment variable in memory only. Credentials never
   appear in Chromium's argv, on disk, or in logs, and Chromium itself
   must present a random per-run credential to the local proxy
-  (answered over CDP, so other local processes cannot ride it). If
-  that proxy also intercepts TLS, point `EGO_CA_CERT` at its CA
-  certificate: it is imported into a profile-local NSS database so
-  Chromium verifies normally. `EGO_CA_SPKI=<base64 SPKI hash>` remains
-  as a fallback; certificate verification is never disabled wholesale.
+  (answered over CDP only for the local proxy origin, so other local
+  processes cannot ride it). If that proxy also intercepts TLS, point
+  `EGO_CA_CERT` at its CA certificate: it is imported into a
+  profile-local NSS database so Chromium verifies normally.
+  `EGO_CA_SPKI=<base64 SPKI hash>` remains as a fallback; certificate
+  verification is never disabled wholesale.
   Note the pinned Chromium build needs regular version bumps — treat
   `scripts/download-chromium.sh` as a starting point, not a frozen
   binary to run for months.

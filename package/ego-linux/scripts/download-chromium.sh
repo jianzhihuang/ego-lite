@@ -12,12 +12,15 @@ mkdir -p "$DEST"
 chmod 700 "$DEST"
 cd "$DEST"
 TMPZIP=$(mktemp "$DEST/.shell.XXXXXX.zip")
-trap 'rm -f "$TMPZIP"' EXIT
+TMPDIR=$(mktemp -d "$DEST/.extract.XXXXXX")
+trap 'rm -rf "$TMPZIP" "$TMPDIR"' EXIT
 curl -fsSL --proto '=https' --tlsv1.2 -o "$TMPZIP" "$URL"
 echo "${SHA256}  $TMPZIP" | sha256sum -c -
-python3 -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall('.')" "$TMPZIP"
-rm -f "$TMPZIP"
+python3 -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$TMPZIP" "$TMPDIR"
+chmod +x "$TMPDIR/chrome-headless-shell-linux64/chrome-headless-shell"
+rm -rf "$DEST/chrome-headless-shell-linux64"
+mv "$TMPDIR/chrome-headless-shell-linux64" "$DEST/chrome-headless-shell-linux64"
+rm -rf "$TMPZIP" "$TMPDIR"
 trap - EXIT
-chmod +x chrome-headless-shell-linux64/chrome-headless-shell
 ./chrome-headless-shell-linux64/chrome-headless-shell --version
 echo "Installed to $DEST/chrome-headless-shell-linux64/chrome-headless-shell"

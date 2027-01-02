@@ -42,15 +42,24 @@ export function parseIpv6(host) {
     h = h.slice(0, -v4[1].length) +
       ((a << 8) | b).toString(16) + ":" + ((c << 8) | d).toString(16);
   }
-  const [left, right] = h.split("::");
-  const parse = (s) => (s ? s.split(":").map((g) => parseInt(g, 16)) : []);
+  const parts = h.split("::");
+  if (parts.length > 2) return null;
+  const [left, right] = parts;
+  const parse = (s) => {
+    if (!s) return [];
+    const tokens = s.split(":");
+    if (tokens.some((t) => !/^[0-9a-f]{1,4}$/.test(t))) return [NaN];
+    return tokens.map((g) => parseInt(g, 16));
+  };
   let groups;
   if (right === undefined) {
     groups = parse(left);
   } else {
     const l = parse(left);
     const r = parse(right);
-    groups = [...l, ...Array(8 - l.length - r.length).fill(0), ...r];
+    const missing = 8 - l.length - r.length;
+    if (missing < 1) return null;
+    groups = [...l, ...Array(missing).fill(0), ...r];
   }
   if (groups.length !== 8 || groups.some((g) => Number.isNaN(g) || g > 0xffff)) {
     return null;
@@ -74,14 +83,20 @@ export function isPrivateIp(host) {
     if ((g[0] & 0xfe00) === 0xfc00) return true;            // fc00::/7 unique-local
     if ((g[0] & 0xffc0) === 0xfec0) return true;            // fec0::/10 site-local (deprecated)
     if ((g[0] & 0xff00) === 0xff00) return true;            // ff00::/8 multicast
-    // ::ffff:0:0/96 IPv4-mapped, ::/96 IPv4-compatible,
-    // 64:ff9b::/96 and 64:ff9b:1::/48 NAT64: judge the embedded IPv4.
+    if (g[0] === 0x0100 && g.slice(1, 4).every((x) => x === 0)) return true; // 100::/64 discard
+    // ::ffff:0:0/96 IPv4-mapped, ::ffff:0:0:0/96 IPv4-translated (RFC 2765),
+    // ::/96 IPv4-compatible, 64:ff9b::/96 and 64:ff9b:1::/48 NAT64,
+    // 2002::/16 6to4: judge the embedded IPv4.
     if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) return embeddedV4();
+    if (g.slice(0, 4).every((x) => x === 0) && g[4] === 0xffff && g[5] === 0) {
+      return embeddedV4();
+    }
     if (g.slice(0, 6).every((x) => x === 0)) return embeddedV4();
     if (g[0] === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0)) {
       return embeddedV4();
     }
     if (g[0] === 0x64 && g[1] === 0xff9b && g[2] === 1) return true;
+    if (g[0] === 0x2002) return isPrivateIpv4(g[1] >> 8, g[1] & 0xff);
     return false;
   }
   return false;
@@ -130,10 +145,20 @@ export function validateConnectTarget(target, { allowPrivate = false } = {}) {
   if (typeof target !== "string" || /[\s\x00-\x1f\x7f]/.test(target)) {
     throw new Error("invalid CONNECT target");
   }
-  const match = target.match(/^(\[[^\]]+\]|[^:]+):(\d{1,5})$/);
+  // Reject URL delimiter characters (/, ?, #, \, @, %) in the host portion so
+  // crafted targets cannot hide a port inside a URL fragment, query, or path.
+  const match = target.match(/^(\[[0-9a-fA-F:.]+\]|[^:/?#\\@%]+):(\d{1,5})$/);
   if (!match) throw new Error("invalid CONNECT target");
   const port = Number(match[2]);
-  validateNavigationUrl(`https://${match[1]}${port === 443 ? "" : `:${port}`}/`,
-    { allowPrivate });
-  return { host: match[1], port };
+  if (port < 1 || port > 65535 || String(port) !== match[2]) {
+    throw new Error("invalid CONNECT target");
+  }
+  const candidate = `https://${match[1]}${port === 443 ? "" : `:${port}`}/`;
+  validateNavigationUrl(candidate, { allowPrivate });
+  const parsed = new URL(candidate);
+  if (parsed.pathname !== "/" || parsed.search || parsed.hash ||
+      parsed.username || parsed.password) {
+    throw new Error("invalid CONNECT target");
+  }
+  return { host: parsed.hostname, port };
 }

@@ -24,10 +24,13 @@
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { lookup } from "node:dns/promises";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  lstat, mkdir, open, readFile, realpath, rename, rm, stat, unlink, writeFile,
+} from "node:fs/promises";
+import { constants as fsConstants, existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { CdpClient } from "./cdp.mjs";
 import { isPrivateIp, validateNavigationUrl } from "./validate.mjs";
 import { startForwardProxy } from "./proxy.mjs";
@@ -54,8 +57,10 @@ export function proxyConfig(env = process.env) {
   if (!raw) return null;
   try {
     const url = new URL(raw);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    const defaultPort = url.protocol === "https:" ? "443" : "3128";
     return {
-      server: `${url.protocol}//${url.hostname}:${url.port || 3128}`,
+      server: `${url.protocol}//${url.hostname}:${url.port || defaultPort}`,
       username: decodeURIComponent(url.username),
       password: decodeURIComponent(url.password),
       bypass: (env.NO_PROXY ?? env.no_proxy ?? "localhost,127.0.0.1")
@@ -64,6 +69,75 @@ export function proxyConfig(env = process.env) {
   } catch {
     return null;
   }
+}
+
+export function isExpectedProxyChallenge(authChallenge, forwardProxy) {
+  if (!forwardProxy || authChallenge?.source !== "Proxy") return false;
+  const origin = String(authChallenge.origin ?? "").replace(/\/+$/, "").toLowerCase();
+  return origin === `http://127.0.0.1:${forwardProxy.port}`;
+}
+
+export async function checkPublicDns(host, resolveDns = lookup) {
+  const bare = host.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+  let records;
+  try {
+    records = await resolveDns(bare, { all: true });
+  } catch {
+    return false; // fail-closed on DNS errors
+  }
+  return Array.isArray(records) && records.length > 0 &&
+    records.every((r) => !isPrivateIp(r.address));
+}
+
+export async function resolveScreenshotPath(
+  rawPath,
+  {
+    cwd = process.cwd(),
+    stateDir = STATE_DIR,
+    screenshotDir = process.env.EGO_SCREENSHOT_DIR,
+  } = {},
+) {
+  const defaultDir = join(stateDir, "screenshots");
+  if (!rawPath) {
+    await mkdir(defaultDir, { recursive: true, mode: 0o700 });
+  }
+  const candidate = rawPath
+    ? resolve(cwd, rawPath)
+    : join(defaultDir, `shot-${Date.now()}-${randomBytes(4).toString("hex")}.png`);
+  // Only allow the working directory, STATE_DIR/screenshots (not STATE_DIR
+  // itself, so spaces.json and profiles/ cannot be overwritten), or
+  // EGO_SCREENSHOT_DIR.
+  const candidateRoots = [cwd, defaultDir, ...(screenshotDir ? [screenshotDir] : [])];
+  const realRoots = [];
+  for (const root of candidateRoots) {
+    try {
+      realRoots.push(await realpath(resolve(root)));
+    } catch { /* root does not exist yet */ }
+  }
+  let parentReal;
+  try {
+    parentReal = await realpath(dirname(candidate));
+  } catch {
+    throw new Error(`screenshot parent directory does not exist: ${dirname(candidate)}`);
+  }
+  const allowed = realRoots.some(
+    (root) => parentReal === root || parentReal.startsWith(root + sep),
+  );
+  if (!allowed) {
+    throw new Error(
+      `screenshot path must be under the working directory, screenshots dir, or EGO_SCREENSHOT_DIR: ${candidate}`,
+    );
+  }
+  const out = join(parentReal, basename(candidate));
+  try {
+    const st = await lstat(out);
+    if (st.isSymbolicLink() || st.isDirectory()) {
+      throw new Error(`refusing to overwrite symlink or directory: ${out}`);
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+  return out;
 }
 
 export function launchArgs({ profileDir, proxy = null }) {
@@ -108,7 +182,7 @@ export function launchArgs({ profileDir, proxy = null }) {
   }
   if (proxy) {
     // Credentials never go in argv (visible in the process table); proxy
-    // authentication is answered over CDP from the environment instead.
+    // authentication uses a per-run random credential answered over CDP.
     args.push(`--proxy-server=${proxy.server}`);
     if (proxy.bypass) args.push(`--proxy-bypass-list=${proxy.bypass}`);
   }
@@ -130,27 +204,49 @@ async function loadSpaces() {
 
 async function saveSpaces(state) {
   const file = await stateFile();
-  const tmp = `${file}.tmp-${process.pid}`;
+  const tmp = `${file}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
   await writeFile(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
-  const { rename } = await import("node:fs/promises");
   await rename(tmp, file);
 }
 
 // Serialize spaces.json read-modify-write across concurrent processes
-// with an exclusive lock file; stale locks (>10s) are broken.
+// with an exclusive lock file; stale locks (>10s) are reaped under a
+// secondary reap lock so two waiters cannot delete a newly acquired lock.
 async function withSpacesLock(fn) {
-  const { open, stat, unlink } = await import("node:fs/promises");
   await mkdir(STATE_DIR, { recursive: true, mode: 0o700 });
   const lockPath = join(STATE_DIR, "spaces.lock");
+  const reapPath = join(STATE_DIR, "spaces.lock.reap");
   const deadline = Date.now() + 10000;
   let handle = null;
+  let myIno = null;
   while (!handle) {
     try {
       handle = await open(lockPath, "wx", 0o600);
+      await handle.writeFile(`${process.pid}\n`);
+      myIno = (await handle.stat()).ino;
     } catch {
       try {
         const info = await stat(lockPath);
-        if (Date.now() - info.mtimeMs > 10000) await unlink(lockPath);
+        if (Date.now() - info.mtimeMs > 10000) {
+          let reapHandle = null;
+          try {
+            reapHandle = await open(reapPath, "wx", 0o600);
+            const current = await stat(lockPath).catch(() => null);
+            if (current && Date.now() - current.mtimeMs > 10000) {
+              await unlink(lockPath).catch(() => {});
+            }
+          } catch {
+            const reapInfo = await stat(reapPath).catch(() => null);
+            if (reapInfo && Date.now() - reapInfo.mtimeMs > 10000) {
+              await unlink(reapPath).catch(() => {});
+            }
+          } finally {
+            if (reapHandle) {
+              await reapHandle.close().catch(() => {});
+              await unlink(reapPath).catch(() => {});
+            }
+          }
+        }
       } catch { /* raced removal */ }
       if (Date.now() > deadline) throw new Error("spaces.json lock timeout");
       await new Promise((r) => setTimeout(r, 50));
@@ -160,7 +256,10 @@ async function withSpacesLock(fn) {
     return await fn();
   } finally {
     await handle.close().catch(() => {});
-    await unlink(lockPath).catch(() => {});
+    const current = await stat(lockPath).catch(() => null);
+    if (current && current.ino === myIno) {
+      await unlink(lockPath).catch(() => {});
+    }
   }
 }
 
@@ -264,17 +363,17 @@ class Page {
   }
 
   async screenshot({ path } = {}) {
+    const out = await resolveScreenshotPath(path);
     const { data } = await this.send("Page.captureScreenshot", { format: "png" }, 30000);
     const buffer = Buffer.from(data, "base64");
-    const out = path ? resolve(path) : join(STATE_DIR, `shot-${Date.now()}.png`);
-    const roots = [resolve(process.cwd()), resolve(STATE_DIR),
-      ...(process.env.EGO_SCREENSHOT_DIR ? [resolve(process.env.EGO_SCREENSHOT_DIR)] : [])];
-    if (!roots.some((root) => out === root || out.startsWith(root + sep))) {
-      throw new Error(
-        `screenshot path must be under the working directory or EGO_SCREENSHOT_DIR: ${out}`,
-      );
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC |
+      (fsConstants.O_NOFOLLOW ?? 0);
+    const handle = await open(out, flags, 0o600);
+    try {
+      await handle.writeFile(buffer);
+    } finally {
+      await handle.close();
     }
-    await writeFile(out, buffer, { mode: 0o600 });
     return out;
   }
 
@@ -365,6 +464,9 @@ export class LinuxHost {
     this.browser = null;
     this.cdp = null;
     this.profileDir = null;
+    this.targetSessions = new Map();
+    this.fetchEnabledSessions = new Set();
+    this.sessionReady = new Map();
   }
 
   async ensureBrowser(profileDir) {
@@ -385,19 +487,32 @@ export class LinuxHost {
     }
     this.profileDir = profileDir;
     const upstream = proxyConfig();
+    const dnsCheck = process.env.EGO_DNS_CHECK === "1";
     let proxy = null;
-    if (upstream) {
-      this.forwardProxy = await startForwardProxy(upstream, { allowPrivate: ALLOW_PRIVATE });
-      proxy = { server: `http://127.0.0.1:${this.forwardProxy.port}`,
-                bypass: upstream.bypass };
+    if (upstream || !ALLOW_PRIVATE) {
+      this.forwardProxy = await startForwardProxy(upstream, {
+        allowPrivate: ALLOW_PRIVATE,
+        dnsCheck,
+      });
+      proxy = {
+        server: `http://127.0.0.1:${this.forwardProxy.port}`,
+        // When blocking private targets, force loopback traffic (including
+        // WebSockets) through the local guard proxy instead of bypassing it.
+        bypass: ALLOW_PRIVATE ? (upstream?.bypass ?? "") : "<-loopback>",
+      };
     }
-    await mkdir(profileDir, { recursive: true, mode: 0o700 });
+    const xdgConfig = join(profileDir, "xdg-config");
+    const xdgCache = join(profileDir, "xdg-cache");
+    await mkdir(xdgConfig, { recursive: true, mode: 0o700 });
+    await mkdir(xdgCache, { recursive: true, mode: 0o700 });
     // Whitelisted environment: the browser must not inherit proxy
-    // credentials or any other secrets from the host process.
-    const env = {};
+    // credentials, user XDG directories, or any other secrets from the host.
+    const env = {
+      XDG_CONFIG_HOME: xdgConfig,
+      XDG_CACHE_HOME: xdgCache,
+    };
     for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TZ",
-      "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
-      "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"]) {
+      "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"]) {
       if (process.env[key]) env[key] = process.env[key];
     }
     if (process.env.EGO_CA_CERT) {
@@ -435,26 +550,67 @@ export class LinuxHost {
     await this.cdp.send("Browser.setDownloadBehavior", { behavior: "deny" })
       .catch(() => {});
     this.installRequestGuard();
+    await this.cdp.send("Target.setAutoAttach", {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+    }).catch(() => {});
   }
 
-  // Validate every network request, not just the first navigation:
-  // redirects, subresources, fetch/XHR and clicks to private targets
-  // are refused here. Also answers the local forwarding proxy's
-  // per-run credential challenge.
+  // Validate every network request across all targets (pages, popups,
+  // OOPIFs, and workers), not just the first navigation: redirects,
+  // subresources, fetch/XHR, and clicks to private targets are refused here.
+  // Also answers the local loopback proxy's per-run credential challenge.
   installRequestGuard() {
-    const dnsCache = new Map();
-    this.cdp.on("Fetch.requestPaused", async (params, sessionId) => { if (process.env.EGO_DEBUG) console.error("paused", params.request?.url?.slice(0,90));
+    this.cdp.on("Target.attachedToTarget", (params) => {
+      const childSessionId = params.sessionId;
+      const targetId = params.targetInfo?.targetId;
+      if (!childSessionId) return;
+      if (targetId && !this.targetSessions.has(targetId)) {
+        this.targetSessions.set(targetId, childSessionId);
+      }
+      this.fetchEnabledSessions.add(childSessionId);
+      const ready = (async () => {
+        try {
+          await this.cdp.send("Fetch.enable", {
+            handleAuthRequests: true,
+            patterns: [{ urlPattern: "*" }],
+          }, childSessionId).catch(() => {});
+          await this.cdp.send("Target.setAutoAttach", {
+            autoAttach: true,
+            waitForDebuggerOnStart: true,
+            flatten: true,
+          }, childSessionId).catch(() => {});
+        } finally {
+          if (params.waitingForDebugger) {
+            await this.cdp.send("Runtime.runIfWaitingForDebugger", {}, childSessionId)
+              .catch(() => {});
+          }
+        }
+      })();
+      this.sessionReady.set(childSessionId, ready);
+    });
+
+    this.cdp.on("Target.detachedFromTarget", (params) => {
+      if (params.sessionId) {
+        this.fetchEnabledSessions.delete(params.sessionId);
+        this.sessionReady.delete(params.sessionId);
+      }
+      if (params.targetId && this.targetSessions.get(params.targetId) === params.sessionId) {
+        this.targetSessions.delete(params.targetId);
+      }
+    });
+
+    this.cdp.on("Fetch.requestPaused", async (params, sessionId) => {
       const url = params.request?.url ?? "";
       let allowed = true;
       try {
         validateNavigationUrl(url, { allowPrivate: ALLOW_PRIVATE });
         if (process.env.EGO_DNS_CHECK === "1" && !ALLOW_PRIVATE) {
-          const host = new URL(url).hostname.replace(/^\[|\]$/g, "");
-          if (!dnsCache.has(host)) {
-            const records = await lookup(host, { all: true }).catch(() => []);
-            dnsCache.set(host, records.every((r) => !isPrivateIp(r.address)));
+          const parsed = new URL(url);
+          if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            allowed = await checkPublicDns(parsed.hostname);
           }
-          allowed = dnsCache.get(host);
         }
       } catch {
         allowed = false;
@@ -468,8 +624,12 @@ export class LinuxHost {
           sessionId).catch(() => {});
       }
     });
-    this.cdp.on("Fetch.authRequired", async (params, sessionId) => { if (process.env.EGO_DEBUG) console.error("authRequired", params.authChallenge?.source, params.authChallenge?.origin);
-      const isLocalProxy = params.authChallenge?.source === "Proxy" && this.forwardProxy;
+
+    this.cdp.on("Fetch.authRequired", async (params, sessionId) => {
+      const isLocalProxy = isExpectedProxyChallenge(
+        params.authChallenge,
+        this.forwardProxy,
+      );
       await this.cdp.send("Fetch.continueWithAuth", {
         requestId: params.requestId,
         authChallengeResponse: isLocalProxy
@@ -483,16 +643,30 @@ export class LinuxHost {
 
   async newPage() {
     const { targetId } = await this.cdp.send("Target.createTarget", { url: "about:blank" });
-    const { sessionId } = await this.cdp.send("Target.attachToTarget", {
-      targetId, flatten: true,
-    });
+    let sessionId = this.targetSessions.get(targetId);
+    if (!sessionId) {
+      ({ sessionId } = await this.cdp.send("Target.attachToTarget", {
+        targetId, flatten: true,
+      }));
+      this.targetSessions.set(targetId, sessionId);
+    }
+    const ready = this.sessionReady.get(sessionId);
+    if (ready) await ready;
     const page = new Page(this, `p${this.pages.length + 1}`, targetId, sessionId);
     await page.send("Page.enable");
     await page.send("Runtime.enable");
-    await page.send("Fetch.enable", {
-      handleAuthRequests: true,
-      patterns: [{ urlPattern: "*" }],
-    });
+    if (!this.fetchEnabledSessions.has(sessionId)) {
+      this.fetchEnabledSessions.add(sessionId);
+      await page.send("Fetch.enable", {
+        handleAuthRequests: true,
+        patterns: [{ urlPattern: "*" }],
+      });
+      await page.send("Target.setAutoAttach", {
+        autoAttach: true,
+        waitForDebuggerOnStart: true,
+        flatten: true,
+      }).catch(() => {});
+    }
     this.pages.push(page);
     return page;
   }
@@ -526,10 +700,12 @@ export class LinuxHost {
   }
 
   async useTaskSpace(nameOrId) {
-    const state = await loadSpaces();
-    const record = state.spaces.find(
-      (space) => space.name === nameOrId || space.id === nameOrId,
-    );
+    const record = await withSpacesLock(async () => {
+      const state = await loadSpaces();
+      return state.spaces.find(
+        (space) => space.name === nameOrId || space.id === nameOrId,
+      );
+    });
     if (!record) throw new Error(`task space not found: ${nameOrId}`);
     await this.ensureBrowser(this.profileDirFor(record));
     if (this.pages.length === 0) await this.newPage();
@@ -577,6 +753,9 @@ export class LinuxHost {
     }
     this.browser = null;
     this.pages = [];
+    this.targetSessions.clear();
+    this.fetchEnabledSessions.clear();
+    this.sessionReady.clear();
     if (this.forwardProxy) {
       await this.forwardProxy.close().catch(() => {});
       this.forwardProxy = null;

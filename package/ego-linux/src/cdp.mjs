@@ -10,6 +10,7 @@ export class CdpClient {
     this.nextId = 1;
     this.pending = new Map();
     this.listeners = new Map();
+    this.closed = false;
     let buffer = Buffer.alloc(0);
     readStream.on("data", (chunk) => {
       buffer = Buffer.concat([buffer, chunk]);
@@ -23,6 +24,18 @@ export class CdpClient {
         this.dispatch(msg);
       }
     });
+    readStream.on("error", (err) => this.failAll(err));
+    readStream.on("end", () => this.failAll(new Error("CDP pipe closed")));
+    readStream.on("close", () => this.failAll(new Error("CDP pipe closed")));
+    writeStream.on("error", (err) => this.failAll(err));
+  }
+
+  failAll(error) {
+    this.closed = true;
+    for (const [id, entry] of this.pending) {
+      this.pending.delete(id);
+      entry.reject(error);
+    }
   }
 
   dispatch(msg) {
@@ -47,6 +60,9 @@ export class CdpClient {
   }
 
   send(method, params = {}, sessionId = undefined, timeoutMs = 60000) {
+    if (this.closed) {
+      return Promise.reject(new Error(`CDP ${method} failed: pipe closed`));
+    }
     const id = this.nextId++;
     const payload = { id, method, params };
     if (sessionId) payload.sessionId = sessionId;
@@ -59,7 +75,13 @@ export class CdpClient {
         resolve: (v) => { clearTimeout(timer); resolve(v); },
         reject: (e) => { clearTimeout(timer); reject(e); },
       });
-      this.writeStream.write(JSON.stringify(payload) + "\0");
+      try {
+        this.writeStream.write(JSON.stringify(payload) + "\0");
+      } catch (err) {
+        this.pending.delete(id);
+        clearTimeout(timer);
+        reject(err);
+      }
     });
   }
 
@@ -80,6 +102,7 @@ export class CdpClient {
   }
 
   close() {
+    this.failAll(new Error("CDP client closed"));
     try { this.writeStream.end(); } catch { /* already closed */ }
   }
 }
