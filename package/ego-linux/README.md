@@ -44,6 +44,16 @@ EOF
 
 `ego-browser skill` prints the supported API.
 
+Optional display/locale settings (normal browser configuration, no
+fingerprint spoofing):
+
+- `EGO_HEADED=1` runs a real window instead of `--headless=new`. It
+  needs a display (`DISPLAY`, e.g. under `xvfb-run`) and a full Chrome
+  build via `$EGO_CHROMIUM_BIN`; the pinned headless shell cannot do
+  this. Headed mode adds `--disable-gpu` for virtual displays.
+- `EGO_LANG=zh-TW` sets `--lang` and `--accept-lang`.
+- Timezone follows the standard `TZ` environment variable.
+
 ## Security model
 
 Differences from a full desktop port are intentional restrictions:

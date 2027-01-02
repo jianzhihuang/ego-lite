@@ -69,6 +69,27 @@ test("launch args use CDP pipe, no debugging TCP port or wildcard origin", () =>
   }
 });
 
+test("headed and language settings are opt-in launch flags", () => {
+  const prev = { ...process.env };
+  process.env.EGO_ALLOW_NO_SANDBOX = "1";
+  try {
+    delete process.env.EGO_HEADED;
+    delete process.env.EGO_LANG;
+    let args = launchArgs({ profileDir: "/tmp/profile" });
+    assert.ok(args.includes("--headless=new"));
+    assert.ok(!args.some((a) => a.startsWith("--lang=")));
+    process.env.EGO_HEADED = "1";
+    process.env.EGO_LANG = "zh-TW";
+    args = launchArgs({ profileDir: "/tmp/profile" });
+    assert.ok(!args.includes("--headless=new"));
+    assert.ok(args.includes("--disable-gpu"));
+    assert.ok(args.includes("--lang=zh-TW"));
+    assert.ok(args.some((a) => a.startsWith("--accept-lang=zh-TW")));
+  } finally {
+    process.env = prev;
+  }
+});
+
 test("mapped/translated/6to4 IPv6, trailing dots, single labels, multicast are blocked", () => {
   for (const url of [
     "http://[::ffff:127.0.0.1]/",

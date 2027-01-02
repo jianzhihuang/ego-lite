@@ -142,7 +142,12 @@ export async function resolveScreenshotPath(
 
 export function launchArgs({ profileDir, proxy = null }) {
   const args = [
-    "--headless=new",
+    // EGO_HEADED=1 runs a real window (needs DISPLAY, e.g. Xvfb):
+    // normal browser configuration, no fingerprint spoofing.
+    ...(process.env.EGO_HEADED === "1" ? ["--disable-gpu"] : ["--headless=new"]),
+    ...(process.env.EGO_LANG
+      ? [`--lang=${process.env.EGO_LANG}`, `--accept-lang=${process.env.EGO_LANG},zh,en`]
+      : []),
     "--no-first-run",
     "--no-default-browser-check",
     "--disable-background-timer-throttling",
@@ -512,7 +517,7 @@ export class LinuxHost {
       XDG_CACHE_HOME: xdgCache,
     };
     for (const key of ["PATH", "HOME", "LANG", "LC_ALL", "TZ",
-      "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"]) {
+      "XDG_RUNTIME_DIR", "DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS"]) {
       if (process.env[key]) env[key] = process.env[key];
     }
     if (process.env.EGO_CA_CERT) {
